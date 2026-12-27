@@ -192,6 +192,11 @@
         border-radius: 8px; padding: 10px 12px; line-height: 1.5; display: none;
       }
       .notice-banner.show { display: block; }
+      .server-status-banner {
+        border: 1px solid #34a853; background: rgba(52, 168, 83, 0.12); color: var(--text-main);
+        border-radius: 8px; padding: 10px 12px; line-height: 1.5; display: none;
+      }
+      .server-status-banner.show { display: block; }
       .device-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
       @media (max-width: 680px) { .device-grid { grid-template-columns: 1fr; } }
       .peer-card {
@@ -289,7 +294,7 @@
             <button class="btn" id="sidePanelClose">×</button>
           </div>
           <div class="side-panel-body">
-            <iframe class="side-panel-iframe" src="https://demo.webfuse.com/+iframetest/?url=https://duck.ai/?origin=funnel_home_website" allow="fullscreen; autoplay; encrypted-media; picture-in-picture; web-share" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>
+            <iframe class="side-panel-iframe" src="/proxy?url=https%3A%2F%2Fduck.ai%2F%3Forigin%3Dfunnel_home_website" allow="fullscreen; autoplay; encrypted-media; picture-in-picture; web-share" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>
           </div>
         </div>
       </div>
@@ -298,12 +303,12 @@
     <div class="modal-overlay" id="cookieModal">
       <div class="modal-container">
         <div class="modal-header">
-          <span>Cookie Vault（開いたリンクのCookie記録）</span>
+          <span>Cookie Vault（サーバー同期 /api/cookies）</span>
           <button class="btn" id="closeCookieBtn">閉じる</button>
         </div>
         <div class="modal-body">
-          <div class="device-row">
-            ※ ブラウザの同一オリジン制限により、クロスオリジン iframe（YouTube / プロキシ経由）の <code>HttpOnly</code> Cookie は親HTMLから直接読み書きできません。ログイン維持には通常タブでの直接アクセスを併用してください。
+          <div class="device-row" id="cookieSyncStatus">
+            サーバーの CookieJar（<code>/api/cookies</code>）と同期します。外部サイトの <code>HttpOnly</code> Cookie もプロキシ経由でサーバー側に保持されます。
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button class="btn btn-primary" id="captureCookieBtn">現在リンクのCookieを保存</button>
@@ -311,7 +316,8 @@
             <button class="btn" id="importCookieJsonBtn">JSON読み込み</button>
             <button class="btn" id="clearCookieVaultBtn">全削除</button>
           </div>
-          <textarea class="cookie-textarea" id="cookieJsonArea" placeholder="保存されたCookieスナップショット (JSON)"></textarea>
+          <input type="file" id="cookieFileInput" accept="application/json,.json" style="display:none;">
+          <textarea class="cookie-textarea" id="cookieJsonArea" placeholder="サーバーから取得したCookie一覧 (JSON)"></textarea>
           <div id="cookieListBox" style="display:flex;flex-direction:column;gap:6px;"></div>
         </div>
       </div>
@@ -326,6 +332,9 @@
         <div class="modal-body">
           <div class="notice-banner" id="fileOriginNotice">
             <strong>file:// で開かれています：</strong> 多くのブラウザでは <code>file://</code> オリジンが非セキュア扱いとなり、マイク許可ダイアログや位置情報取得がブロックされます。権限要求を確実に通すには <code>http://localhost</code> / <code>http://127.0.0.1</code>（または HTTPS）で配信して開いてください。
+          </div>
+          <div class="server-status-banner" id="serverOriginNotice">
+            <strong>サーバー配信中：</strong> <span id="serverOriginText"></span> で正常配信されています。<code>/proxy</code> と <code>/api/cookies</code> を使用します。
           </div>
           <div class="device-grid">
             <div class="peer-card">
@@ -374,13 +383,14 @@
     </div>
 
     <script>
-      const proxyBase = 'https://demo.webfuse.com/+iframetest/?url=';
-      const COOKIE_VAULT_KEY = 'vb_v2_2_cookie_vault_v1';
+      const PROXY_ENDPOINT = '/proxy?url=';
+      const COOKIE_API_ENDPOINT = '/api/cookies';
       const params = new URLSearchParams(location.search);
       const peerRole = params.get('role') === 'guest' ? 'guest' : 'host';
       const peerId = `${peerRole}-${Math.random().toString(36).slice(2, 8)}`;
       const deviceChannel = ('BroadcastChannel' in window) ? new BroadcastChannel('vb-v2_2-devices') : null;
       const isFileOrigin = location.protocol === 'file:';
+      const isServerOrigin = location.protocol === 'http:' || location.protocol === 'https:';
 
       const KNOWN_SITE_ALIASES = {
         'youtube': 'https://www.youtube.com/',
@@ -418,22 +428,49 @@
       let tabs = [], activeTabId = null, tabIdCounter = 0;
       let bookmarks = JSON.parse(localStorage.getItem('bookmarks')) || [];
       let historyLog = JSON.parse(localStorage.getItem('historyLog')) || [];
-      let cookieVault = JSON.parse(localStorage.getItem(COOKIE_VAULT_KEY) || '{}');
+      let serverCookiesData = [];
       let isPicking = false, hlsInstance = null;
       let localDevices = [], peerDevices = [], localGeoText = '位置情報: 未要求', peerGeoText = '相手の位置情報: 未受信';
+
       document.getElementById('roleBadge').textContent = peerRole.toUpperCase();
       document.getElementById('fileOriginNotice').classList.toggle('show', isFileOrigin);
+      document.getElementById('serverOriginNotice').classList.toggle('show', isServerOrigin);
+      if (isServerOrigin) {
+        document.getElementById('serverOriginText').textContent = `${location.protocol}//${location.host}`;
+      }
 
-      const proxyBypassDomains = ['youtube.com', 'youtu.be', 'youtube-nocookie.com'];
-      const proxyBypassExtensions = ['.mp4', '.webm', '.m3u8', '.mpd'];
-      const isHlsUrl = (u) => { try { return new URL(u).pathname.toLowerCase().endsWith('.m3u8'); } catch { return false; } };
-      const isDirectVideoUrl = (u) => { try { return ['.mp4', '.webm', '.ogg', '.mov', '.m3u8'].some(e => new URL(u).pathname.toLowerCase().endsWith(e)); } catch { return false; } };
-      const shouldBypassProxy = (u) => {
-        try {
-          const parsed = new URL(u), h = parsed.hostname.toLowerCase(), p = parsed.pathname.toLowerCase();
-          return proxyBypassDomains.some(d => h === d || h.endsWith('.' + d)) || proxyBypassExtensions.some(e => p.endsWith(e));
-        } catch { return false; }
+      const proxyBypassExtensions = ['.mp4', '.webm', '.ogg', '.mov', '.m3u8', '.mpd'];
+      const isHlsUrl = (u) => {
+        try { return new URL(unwrapProxyUrl(u)).pathname.toLowerCase().endsWith('.m3u8'); } catch { return false; }
       };
+      const isDirectVideoUrl = (u) => {
+        try { return proxyBypassExtensions.some(e => new URL(unwrapProxyUrl(u)).pathname.toLowerCase().endsWith(e)); } catch { return false; }
+      };
+
+      function isProxiedUrl(u) {
+        return typeof u === 'string' && (u.startsWith(PROXY_ENDPOINT) || u.includes('/proxy?url='));
+      }
+
+      function unwrapProxyUrl(u) {
+        if (!u) return '';
+        if (u.startsWith(PROXY_ENDPOINT)) {
+          return decodeURIComponent(u.slice(PROXY_ENDPOINT.length));
+        }
+        try {
+          const parsed = new URL(u, location.origin);
+          if (parsed.pathname === '/proxy' && parsed.searchParams.has('url')) {
+            return parsed.searchParams.get('url');
+          }
+        } catch {}
+        return u;
+      }
+
+      function toProxyUrl(targetUrl) {
+        if (!targetUrl || targetUrl === 'chrome://newtab') return '';
+        if (!/^https?:\/\//i.test(targetUrl)) return targetUrl;
+        if (isProxiedUrl(targetUrl)) return targetUrl;
+        return `${PROXY_ENDPOINT}${encodeURIComponent(targetUrl)}`;
+      }
 
       const isUrl = (s) => {
         if (!s || /\s/.test(s)) return false;
@@ -445,76 +482,119 @@
       };
 
       function formatDisplayUrl(input) {
-        const t = (input || '').trim();
-        if (!t || t === 'chrome://newtab') return 'chrome://newtab';
-        const lower = t.toLowerCase();
+        const raw = unwrapProxyUrl((input || '').trim());
+        if (!raw || raw === 'chrome://newtab') return 'chrome://newtab';
+        const lower = raw.toLowerCase();
         if (KNOWN_SITE_ALIASES[lower]) return KNOWN_SITE_ALIASES[lower];
-        if (isUrl(t)) return /^https?:\/\//i.test(t) ? t : 'https://' + t;
-        return defaultSearch + encodeURIComponent(t);
+        if (isUrl(raw)) return /^https?:\/\//i.test(raw) ? raw : 'https://' + raw;
+        return defaultSearch + encodeURIComponent(raw);
       }
 
       function resolveBackendUrl(displayUrl, forceVideoSearch = false) {
-        if (forceVideoSearch) {
-          return 'https://duckduckgo.com/?q=' + encodeURIComponent(displayUrl) + '&iax=videos&ia=videos';
-        }
-        const ytMatch = displayUrl.match(/(?:youtube\.com\/(?:watch\?v=|shorts\/|embed\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/i);
-        if (ytMatch) {
-          return `https://www.youtube-nocookie.com/embed/${ytMatch[1]}?rel=0&modestbranding=1&playsinline=1&fs=1`;
-        }
-        try {
-          const parsed = new URL(displayUrl);
-          const h = parsed.hostname.toLowerCase();
-          if (h === 'youtube.com' || h.endsWith('.youtube.com') || h === 'youtu.be') {
-            return 'https://www.youtube-nocookie.com/embed?listType=search&list=' + encodeURIComponent('trending');
-          }
-        } catch {}
-        return shouldBypassProxy(displayUrl) ? displayUrl : proxyBase + encodeURIComponent(displayUrl);
+        const target = forceVideoSearch
+          ? 'https://duckduckgo.com/?q=' + encodeURIComponent(displayUrl) + '&iax=videos&ia=videos'
+          : unwrapProxyUrl(displayUrl);
+        if (!target || target === 'chrome://newtab') return '';
+        if (isDirectVideoUrl(target)) return target;
+        return toProxyUrl(target);
       }
 
-      const stripProtocol = (u) => u === 'chrome://newtab' ? '' : u.replace(/^https?:\/\//i, '');
+      const stripProtocol = (u) => {
+        const unwrapped = unwrapProxyUrl(u);
+        return unwrapped === 'chrome://newtab' ? '' : unwrapped.replace(/^https?:\/\//i, '');
+      };
 
-      // Cookie Vault（開いたリンクのCookie記録）
-      function getOriginKey(url) {
-        try { return new URL(url).origin; } catch { return url || 'unknown'; }
+      // Cookie Vault（サーバー /api/cookies 連携）
+      function normalizeCookiePayload(payload) {
+        if (Array.isArray(payload)) return payload;
+        if (payload && Array.isArray(payload.cookies)) return payload.cookies;
+        if (payload && typeof payload === 'object') {
+          return Object.entries(payload).map(([key, val]) => ({ key, value: val }));
+        }
+        return [];
       }
-      function saveCookieSnapshot(displayUrl, backendUrl) {
-        if (!displayUrl || displayUrl === 'chrome://newtab') return;
-        const key = getOriginKey(displayUrl);
-        let sameOriginCookies = '';
-        let iframeReadable = false;
+
+      async function fetchServerCookies() {
+        const statusEl = document.getElementById('cookieSyncStatus');
         try {
-          const iframe = document.querySelector(`.tab-content-wrapper[data-id="${activeTabId}"] .web-view`);
-          if (iframe && iframe.contentDocument) {
-            sameOriginCookies = iframe.contentDocument.cookie || '';
-            iframeReadable = true;
-          }
-        } catch {}
-        const hostCookies = document.cookie || '';
-        cookieVault[key] = {
-          url: displayUrl,
-          backendUrl: backendUrl || '',
-          updatedAt: new Date().toISOString(),
-          hostCookie: hostCookies,
-          frameCookie: sameOriginCookies,
-          frameReadable: iframeReadable
-        };
-        localStorage.setItem(COOKIE_VAULT_KEY, JSON.stringify(cookieVault));
+          const res = await fetch(COOKIE_API_ENDPOINT, {
+            method: 'GET',
+            credentials: 'same-origin',
+            cache: 'no-store'
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+          serverCookiesData = normalizeCookiePayload(data);
+          renderCookieModal(data);
+          statusEl.textContent = `サーバー同期完了: ${serverCookiesData.length} 件のCookieを取得しました。`;
+          appendDebugLog('info', `GET ${COOKIE_API_ENDPOINT} -> ${serverCookiesData.length} items`);
+          return data;
+        } catch (err) {
+          statusEl.textContent = `サーバー取得エラー: ${err.message}`;
+          appendDebugLog('error', `GET ${COOKIE_API_ENDPOINT} failed: ${err.message}`);
+          return null;
+        }
       }
-      function renderCookieModal() {
+
+      async function uploadServerCookies(jsonPayload) {
+        const statusEl = document.getElementById('cookieSyncStatus');
+        const res = await fetch(COOKIE_API_ENDPOINT, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(jsonPayload)
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const result = await res.json().catch(() => ({}));
+        await fetchServerCookies();
+        statusEl.textContent = 'JSONをサーバーのCookieJarへ復元しました。';
+        appendDebugLog('info', `POST ${COOKIE_API_ENDPOINT} succeeded`);
+        return result;
+      }
+
+      async function deleteServerCookies() {
+        const statusEl = document.getElementById('cookieSyncStatus');
+        const res = await fetch(COOKIE_API_ENDPOINT, {
+          method: 'DELETE',
+          credentials: 'same-origin'
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        serverCookiesData = [];
+        document.getElementById('cookieJsonArea').value = '[]';
+        renderCookieModal([]);
+        statusEl.textContent = 'サーバー側のCookieと cookies.json を削除しました。';
+        appendDebugLog('info', `DELETE ${COOKIE_API_ENDPOINT} succeeded`);
+      }
+
+      function renderCookieModal(rawData = serverCookiesData) {
         const area = document.getElementById('cookieJsonArea');
         const box = document.getElementById('cookieListBox');
-        area.value = JSON.stringify(cookieVault, null, 2);
-        const entries = Object.entries(cookieVault);
-        box.innerHTML = entries.length
-          ? entries.map(([origin, item]) => `
-              <div class="device-row">
-                <strong>${origin}</strong> (${item.frameReadable ? 'frame読取可' : 'cross-origin制限'})<br>
-                URL: ${item.url}<br>
-                Host Cookie: ${item.hostCookie || '(なし)'}<br>
-                更新: ${item.updatedAt}
-              </div>
-            `).join('')
-          : '<div class="device-row">保存されたCookie記録はありません。</div>';
+        const list = normalizeCookiePayload(rawData);
+        area.value = JSON.stringify(rawData ?? list, null, 2);
+        box.innerHTML = list.length
+          ? list.map((item, idx) => {
+              const domain = item.domain || item.origin || item.key || `Cookie #${idx + 1}`;
+              const name = item.name || '';
+              const path = item.path || '/';
+              const valuePreview = typeof item.value === 'string'
+                ? item.value
+                : JSON.stringify(item.value ?? item);
+              return `
+                <div class="device-row">
+                  <strong>${escapeHtml(String(domain))}</strong> ${name ? `<code>${escapeHtml(String(name))}</code>` : ''} <span>(${escapeHtml(String(path))})</span><br>
+                  Value: ${escapeHtml(String(valuePreview))}
+                </div>
+              `;
+            }).join('')
+          : '<div class="device-row">サーバーに保存されたCookieはありません。</div>';
+      }
+
+      function escapeHtml(str) {
+        return str
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
       }
 
       function getActiveMedia(wrapper) {
@@ -523,6 +603,7 @@
         const f = wrapper.querySelector('.web-view'); if (f && f.style.display === 'block') return f;
         return null;
       }
+
       function setPickingMode(enable) {
         isPicking = enable; pickElBtn.classList.toggle('active-tool', enable);
         document.querySelectorAll('.picker-shield').forEach(s => s.remove());
@@ -538,6 +619,7 @@
         });
         wrapper.appendChild(shield);
       }
+
       pickElBtn.addEventListener('click', () => setPickingMode(!isPicking));
       pseudoFsBtn.addEventListener('click', () => {
         const target = getActiveMedia(document.querySelector(`.tab-content-wrapper[data-id="${activeTabId}"]`));
@@ -566,8 +648,9 @@
         video.pause(); video.removeAttribute('src'); video.style.display = 'none';
         iframe.style.display = 'none'; ntp.style.display = 'none';
 
-        if (displayUrl === 'chrome://newtab') { ntp.style.display = 'flex'; return ''; }
-        const backendUrl = resolveBackendUrl(displayUrl, forceVideoSearch);
+        const cleanDisplayUrl = formatDisplayUrl(displayUrl);
+        if (cleanDisplayUrl === 'chrome://newtab') { ntp.style.display = 'flex'; return ''; }
+        const backendUrl = resolveBackendUrl(cleanDisplayUrl, forceVideoSearch);
 
         if (isHlsUrl(backendUrl) && window.Hls?.isSupported()) {
           video.style.display = 'block';
@@ -575,7 +658,6 @@
           hlsInstance.loadSource(backendUrl);
           hlsInstance.attachMedia(video);
           hlsInstance.on(Hls.Events.ERROR, (_, d) => { if (d.fatal) fallback.classList.add('show'); });
-          saveCookieSnapshot(displayUrl, backendUrl);
           return backendUrl;
         }
         if (isDirectVideoUrl(backendUrl)) {
@@ -583,13 +665,10 @@
           video.src = backendUrl;
           video.play().catch(() => {});
           video.onerror = () => fallback.classList.add('show');
-          saveCookieSnapshot(displayUrl, backendUrl);
           return backendUrl;
         }
         iframe.style.display = 'block';
-        iframe.onload = () => saveCookieSnapshot(displayUrl, backendUrl);
         iframe.src = backendUrl;
-        saveCookieSnapshot(displayUrl, backendUrl);
         return backendUrl;
       }
 
@@ -597,7 +676,7 @@
       function renderBookmarksBar() {
         bookmarksBar.innerHTML = '';
         bookmarks.forEach(bm => {
-          const el = document.createElement('div'); el.className = 'bookmark-item'; el.textContent = bm.title;
+          const el = document.createElement('div'); el.className = 'bookmark-item'; el.textContent = stripProtocol(bm.title || bm.url);
           el.onclick = () => loadUrl(bm.url); bookmarksBar.appendChild(el);
         });
       }
@@ -622,7 +701,8 @@
 
       function updateToolbar() {
         const tab = tabs.find(t => t.id === activeTabId); if (!tab) return;
-        const cur = tab.history[tab.historyIndex];
+        const cur = formatDisplayUrl(tab.history[tab.historyIndex]);
+        tab.history[tab.historyIndex] = cur;
         urlInput.value = stripProtocol(cur);
         const tabEl = document.querySelector(`.chrome-tab[data-id="${activeTabId}"] .tab-title`);
         if (tabEl) tabEl.textContent = stripProtocol(cur) || 'New Tab';
@@ -660,7 +740,7 @@
           </div>`;
         const ni = wrapper.querySelector('.ntp-search-box'); ni.onkeydown = (e) => { if (e.key === 'Enter') loadUrl(ni.value); };
         wrapper.querySelector('.find-vid-btn').onclick = () => { const t = tabs.find(x => x.id === id); if (t) loadUrl(t.history[t.historyIndex], true); };
-        wrapper.querySelector('.ext-vid-btn').onclick = () => { const t = tabs.find(x => x.id === id); const c = t?.history[t.historyIndex]; if (c && c !== 'chrome://newtab') window.open(c, '_blank', 'noopener,noreferrer'); };
+        wrapper.querySelector('.ext-vid-btn').onclick = () => { const t = tabs.find(x => x.id === id); const c = t?.history[t.historyIndex]; if (c && c !== 'chrome://newtab') window.open(formatDisplayUrl(c), '_blank', 'noopener,noreferrer'); };
         wrapper.querySelector('.retry-vid-btn').onclick = () => { const t = tabs.find(x => x.id === id); if (t) renderWrapperBackend(wrapper, t.history[t.historyIndex], false); };
         webViews.appendChild(wrapper);
         renderWrapperBackend(wrapper, displayUrl, false);
@@ -669,7 +749,7 @@
 
       function loadUrl(raw, forceVideoSearch = false) {
         const tab = tabs.find(t => t.id === activeTabId); if (!tab) return;
-        const prevUrl = tab.history[tab.historyIndex];
+        const prevUrl = formatDisplayUrl(tab.history[tab.historyIndex]);
         const displayUrl = formatDisplayUrl(raw);
         overwriteActiveLinkRecords(tab, prevUrl, displayUrl);
 
@@ -684,14 +764,14 @@
       }
 
       urlInput.onkeydown = (e) => { if (e.key === 'Enter') loadUrl(urlInput.value); };
-      backBtn.onclick = () => { const t = tabs.find(x => x.id === activeTabId); if (t && t.historyIndex > 0) { const prev = t.history[t.historyIndex]; t.historyIndex--; const next = t.history[t.historyIndex]; overwriteActiveLinkRecords(t, prev, next); renderWrapperBackend(document.querySelector(`.tab-content-wrapper[data-id="${activeTabId}"]`), next); updateToolbar(); } };
-      forwardBtn.onclick = () => { const t = tabs.find(x => x.id === activeTabId); if (t && t.historyIndex < t.history.length - 1) { const prev = t.history[t.historyIndex]; t.historyIndex++; const next = t.history[t.historyIndex]; overwriteActiveLinkRecords(t, prev, next); renderWrapperBackend(document.querySelector(`.tab-content-wrapper[data-id="${activeTabId}"]`), next); updateToolbar(); } };
-      reloadBtn.onclick = () => { const t = tabs.find(x => x.id === activeTabId); if (t) { const cur = t.history[t.historyIndex]; overwriteActiveLinkRecords(t, cur, cur); renderWrapperBackend(document.querySelector(`.tab-content-wrapper[data-id="${activeTabId}"]`), cur); updateToolbar(); } };
+      backBtn.onclick = () => { const t = tabs.find(x => x.id === activeTabId); if (t && t.historyIndex > 0) { const prev = t.history[t.historyIndex]; t.historyIndex--; const next = formatDisplayUrl(t.history[t.historyIndex]); overwriteActiveLinkRecords(t, prev, next); renderWrapperBackend(document.querySelector(`.tab-content-wrapper[data-id="${activeTabId}"]`), next); updateToolbar(); } };
+      forwardBtn.onclick = () => { const t = tabs.find(x => x.id === activeTabId); if (t && t.historyIndex < t.history.length - 1) { const prev = t.history[t.historyIndex]; t.historyIndex++; const next = formatDisplayUrl(t.history[t.historyIndex]); overwriteActiveLinkRecords(t, prev, next); renderWrapperBackend(document.querySelector(`.tab-content-wrapper[data-id="${activeTabId}"]`), next); updateToolbar(); } };
+      reloadBtn.onclick = () => { const t = tabs.find(x => x.id === activeTabId); if (t) { const cur = formatDisplayUrl(t.history[t.historyIndex]); overwriteActiveLinkRecords(t, cur, cur); renderWrapperBackend(document.querySelector(`.tab-content-wrapper[data-id="${activeTabId}"]`), cur); updateToolbar(); } };
       homeBtn.onclick = () => loadUrl('chrome://newtab');
       newTabBtn.onclick = () => createTab();
       starBtn.onclick = () => {
         const t = tabs.find(x => x.id === activeTabId); if (!t) return;
-        const c = t.history[t.historyIndex]; if (c === 'chrome://newtab') return;
+        const c = formatDisplayUrl(t.history[t.historyIndex]); if (c === 'chrome://newtab') return;
         const i = bookmarks.findIndex(b => b.url === c);
         if (i > -1) bookmarks.splice(i, 1); else bookmarks.push({ title: stripProtocol(c), url: c });
         saveBookmarks(); updateToolbar();
@@ -711,7 +791,7 @@
       document.getElementById('themeToggleItem').onclick = () => document.body.classList.toggle('dark-mode');
       document.getElementById('newTabMenuItem').onclick = () => createTab();
       document.getElementById('historyMenuItem').onclick = () => {
-        historyListContainer.innerHTML = historyLog.length ? historyLog.map(h => `<div class="history-item"><span>${h.title}</span><span>${h.time}</span></div>`).join('') : '<div class="history-item">No history</div>';
+        historyListContainer.innerHTML = historyLog.length ? historyLog.map(h => `<div class="history-item"><span>${escapeHtml(stripProtocol(h.title || h.url))}</span><span>${escapeHtml(h.time || '')}</span></div>`).join('') : '<div class="history-item">No history</div>';
         historyModal.classList.add('show');
       };
       document.getElementById('closeHistoryModal').onclick = () => historyModal.classList.remove('show');
@@ -724,43 +804,65 @@
       };
       discordExtBtn.onclick = () => window.open('https://discord.com/app', '_blank', 'noopener,noreferrer');
 
-      // Cookie Modal Events
+      // Cookie Modal Events（サーバー /api/cookies と完全連携）
       const cookieModal = document.getElementById('cookieModal');
-      cookieBtn.onclick = () => { renderCookieModal(); cookieModal.classList.add('show'); };
+      const cookieFileInput = document.getElementById('cookieFileInput');
+
+      cookieBtn.onclick = async () => {
+        cookieModal.classList.add('show');
+        await fetchServerCookies();
+      };
       document.getElementById('closeCookieBtn').onclick = () => cookieModal.classList.remove('show');
-      document.getElementById('captureCookieBtn').onclick = () => {
-        const t = tabs.find(x => x.id === activeTabId);
-        const cur = t?.history[t.historyIndex] || '';
-        saveCookieSnapshot(cur, cur ? resolveBackendUrl(cur) : '');
-        renderCookieModal();
-      };
-      document.getElementById('exportCookieJsonBtn').onclick = () => {
-        const a = document.createElement('a');
-        a.href = 'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(cookieVault, null, 2));
-        a.download = 'cookie-vault.json'; a.click();
-      };
-      document.getElementById('importCookieJsonBtn').onclick = () => {
-        try {
-          const parsed = JSON.parse(document.getElementById('cookieJsonArea').value || '{}');
-          if (parsed && typeof parsed === 'object') {
-            cookieVault = parsed;
-            localStorage.setItem(COOKIE_VAULT_KEY, JSON.stringify(cookieVault));
-            renderCookieModal();
-          }
-        } catch { alert('JSON形式が不正です'); }
-      };
-      document.getElementById('clearCookieVaultBtn').onclick = () => {
-        cookieVault = {};
-        localStorage.removeItem(COOKIE_VAULT_KEY);
-        renderCookieModal();
+
+      document.getElementById('captureCookieBtn').onclick = async () => {
+        await fetchServerCookies();
       };
 
-      // マイク・位置情報・デバイス同期（file:// フォールバック対応）
+      document.getElementById('exportCookieJsonBtn').onclick = async () => {
+        const data = await fetchServerCookies();
+        if (!data) return;
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'cookies.json';
+        a.click();
+        URL.revokeObjectURL(url);
+      };
+
+      document.getElementById('importCookieJsonBtn').onclick = () => {
+        cookieFileInput.value = '';
+        cookieFileInput.click();
+      };
+
+      cookieFileInput.onchange = async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        try {
+          const text = await file.text();
+          const parsed = JSON.parse(text);
+          await uploadServerCookies(parsed);
+        } catch (err) {
+          alert(`JSON読み込みに失敗しました: ${err.message}`);
+          appendDebugLog('error', `Cookie JSON import failed: ${err.message}`);
+        }
+      };
+
+      document.getElementById('clearCookieVaultBtn').onclick = async () => {
+        try {
+          await deleteServerCookies();
+        } catch (err) {
+          alert(`サーバー削除に失敗しました: ${err.message}`);
+          appendDebugLog('error', `DELETE ${COOKIE_API_ENDPOINT} failed: ${err.message}`);
+        }
+      };
+
+      // マイク・位置情報・デバイス同期
       const devicesModal = document.getElementById('devicesModal');
       const geoStatusBox = document.getElementById('geoStatusBox');
       const peerGeoBox = document.getElementById('peerGeoBox');
       function renderDevices(el, list, empty) {
-        el.innerHTML = list.length ? list.map(d => `<div class="device-row">[${d.kind}] ${d.label || '(ラベル未取得 / file://制限の可能性)'}</div>`).join('') : `<div class="device-row">${empty}</div>`;
+        el.innerHTML = list.length ? list.map(d => `<div class="device-row">[${escapeHtml(d.kind)}] ${escapeHtml(d.label || '(ラベル未取得 / file://制限の可能性)')}</div>`).join('') : `<div class="device-row">${empty}</div>`;
       }
       function broadcastSync() {
         deviceChannel?.postMessage({ type: 'sync', role: peerRole, peerId, time: new Date().toLocaleTimeString(), devices: localDevices, geo: localGeoText });
@@ -853,11 +955,11 @@
       document.getElementById('debugConsoleBtn').onclick = () => debugConsole.classList.toggle('show');
       document.getElementById('closeDebugBtn').onclick = () => debugConsole.classList.remove('show');
       document.getElementById('clearDebugBtn').onclick = () => { debugConsoleBody.innerHTML = ''; };
-      const openExt = () => { const t = tabs.find(x => x.id === activeTabId); const c = t?.history[t.historyIndex]; if (c && c !== 'chrome://newtab') window.open(c, '_blank', 'noopener,noreferrer'); };
+      const openExt = () => { const t = tabs.find(x => x.id === activeTabId); const c = t?.history[t.historyIndex]; if (c && c !== 'chrome://newtab') window.open(formatDisplayUrl(c), '_blank', 'noopener,noreferrer'); };
       document.getElementById('openExternalBtn').onclick = openExt;
       document.getElementById('openExtFromDebugBtn').onclick = openExt;
       document.getElementById('copyDebugInfoBtn').onclick = () => {
-        const t = tabs.find(x => x.id === activeTabId); const c = t?.history[t.historyIndex] || '';
+        const t = tabs.find(x => x.id === activeTabId); const c = formatDisplayUrl(t?.history[t.historyIndex] || '');
         const backend = c && c !== 'chrome://newtab' ? resolveBackendUrl(c) : '';
         const info = `Display: ${c} | Backend: ${backend} | Protocol: ${location.protocol} | Geo: ${localGeoText}`;
         navigator.clipboard?.writeText(info).catch(() => {}); appendDebugLog('info', info);
@@ -872,7 +974,7 @@
       window.addEventListener('load', () => {
         if (window.matchMedia?.('(prefers-color-scheme: dark)').matches) document.body.classList.add('dark-mode');
         renderBookmarksBar(); createTab();
-        appendDebugLog('info', `v2.2 + Cookie Vault ready (${peerRole.toUpperCase()}, protocol=${location.protocol}).`);
+        appendDebugLog('info', `v2.2 server-linked ready (${peerRole.toUpperCase()}, origin=${location.origin}).`);
         scanLocalDevices(false);
         if (peerRole === 'guest') devicesModal.classList.add('show');
       });
